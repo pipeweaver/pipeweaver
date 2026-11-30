@@ -23,17 +23,48 @@ use pipeweaver_pipewire::{
 use pipeweaver_profile::Profile;
 use pipeweaver_shared::{AppTarget, DeviceType, FilterConfig, Mix, PortDirection};
 use std::collections::HashMap;
+use std::future::Future;
 use std::thread;
 use std::time::Duration;
 use strum::IntoEnumIterator;
 use tokio::select;
 use tokio::sync::mpsc::Sender;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use ulid::Ulid;
 
 type StdRecv = std::sync::mpsc::Receiver<PipewireReceiver>;
+
+/// Resolves only when the Pipewire thread has flagged that it exited.
+async fn wait_for_exit(exit: &mut watch::Receiver<bool>) {
+    let res = exit.wait_for(|exited| *exited).await.map(|_| ());
+    if res.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Races a future against the Pipewire-exited flag.
+async fn or_exit<T>(exit: &mut watch::Receiver<bool>, fut: impl Future<Output = T>) -> Option<T> {
+    select! {
+        _ = wait_for_exit(exit) => None,
+        result = fut => Some(result),
+    }
+}
+
+/// A helper macro for the above
+macro_rules! guard {
+    ($exit:expr, $fut:expr, $flag:ident) => {
+        match or_exit($exit, $fut).await {
+            Some(value) => value,
+            None => {
+                debug!("Pipewire exited while waiting on a handler");
+                $flag = true;
+                break;
+            }
+        }
+    };
+}
 
 pub(crate) struct PipewireManager {
     command_receiver: mpsc::Receiver<ManagerMessage>,
@@ -243,8 +274,13 @@ impl PipewireManager {
         let (send_async, mut recv_async) = mpsc::channel(2048);
         let send_local_async = send_async.clone();
 
+        // Side channel: the wrapper thread raises this the instant it sees `Exited`, independent
+        // of whether the manager loop is currently free to read from `recv_async`. Any handler
+        // which awaits the Pipewire thread is raced against this via `guard!` / `or_exit`.
+        let (exit_tx, mut exit_rx) = watch::channel(false);
+
         // Spawn up the Sync -> Async task loop
-        let receiver = thread::spawn(|| run_receiver_wrapper(recv, send_async));
+        let receiver = thread::spawn(move || run_receiver_wrapper(recv, send_async, exit_tx));
 
         // Run up the Pipewire Handler
         let pipewire = PipewireRunner::new(send.clone());
@@ -290,19 +326,27 @@ impl PipewireManager {
                 Some(command) = self.command_receiver.recv() => {
                     match command {
                         ManagerMessage::Execute(command, tx) => {
-                            let result = self.handle_command(command).await;
-
-                            // Map the result to a PW Response and send it
-                            let _ = tx.send(match result {
-                                Ok(response) => response,
-                                Err(e) => PWCommandResponse::Err(e.to_string())
-                            });
+                            match or_exit(&mut exit_rx, self.handle_command(command)).await {
+                                Some(result) => {
+                                    // Map the result to a PW Response and send it
+                                    let _ = tx.send(match result {
+                                        Ok(response) => response,
+                                        Err(e) => PWCommandResponse::Err(e.to_string())
+                                    });
+                                }
+                                None => {
+                                    let _ = tx.send(PWCommandResponse::Err("Pipewire exited".to_string()));
+                                    debug!("Pipewire exited while executing a command");
+                                    pipewire_exited = true;
+                                    break;
+                                }
+                            }
                         }
                         ManagerMessage::GetAudioConfiguration(tx) => {
                             let _ = tx.send(self.get_audio_config().await);
                         }
                         ManagerMessage::SetMetering(enabled) => {
-                            let _ = self.set_metering(enabled).await;
+                            let _ = guard!(&mut exit_rx, self.set_metering(enabled), pipewire_exited);
                         }
                         ManagerMessage::SetAudioQuantum(value, callback) => {
                             self.profile.audio_node_quantum = value;
@@ -336,7 +380,7 @@ impl PipewireManager {
                             }
 
                             debug!("Loading Profile, Clock Rate: {:?}", self.clock_rate);
-                            if let Err(e) = self.load_profile().await {
+                            if let Err(e) = guard!(&mut exit_rx, self.load_profile(), pipewire_exited) {
                                 error!("Error Loading Profile: {}", e);
                             }
                             loaded_profile = true;
@@ -418,14 +462,22 @@ impl PipewireManager {
                                 self.node_list[DeviceType::Source].push(physical_node.clone());
                                 if node.is_usable {
                                     let sender = self.worker_sender.clone();
-                                    let _ = self.source_device_added(physical_node.clone(), sender.clone()).await;
+                                    let _ = guard!(
+                                        &mut exit_rx,
+                                        self.source_device_added(physical_node.clone(), sender.clone()),
+                                        pipewire_exited
+                                    );
                                 }
                             }
                             if is_target {
                                 self.node_list[DeviceType::Target].push(physical_node.clone());
                                 if node.is_usable {
                                     let sender = self.worker_sender.clone();
-                                    let _ = self.target_device_added(physical_node, sender).await;
+                                    let _ = guard!(
+                                        &mut exit_rx,
+                                        self.target_device_added(physical_node, sender),
+                                        pipewire_exited
+                                    );
                                 }
                             }
 
@@ -448,7 +500,7 @@ impl PipewireManager {
                                 }
                             }
 
-                            let _ = self.device_sync_volume(id, volume).await;
+                            let _ = guard!(&mut exit_rx, self.device_sync_volume(id, volume), pipewire_exited);
                             let _ = self.worker_sender.send(TransientChange).await;
                         }
                         PipewireReceiver::DeviceMuteChanged(id, muted) => {
@@ -464,7 +516,7 @@ impl PipewireManager {
                                 }
                             }
 
-                            let _ = self.device_sync_mute(id, muted).await;
+                            let _ = guard!(&mut exit_rx, self.device_sync_mute(id, muted), pipewire_exited);
                             let _ = self.worker_sender.send(TransientChange).await;
                         }
                         PipewireReceiver::DeviceRemoved(id) => {
@@ -472,22 +524,22 @@ impl PipewireManager {
                             if let Some(node) = self.device_nodes.remove(&id) {
                                 match node.node_class {
                                     MediaClass::Source => {
-                                        let _ = self.source_device_removed(id).await;
+                                        let _ = guard!(&mut exit_rx, self.source_device_removed(id), pipewire_exited);
                                     }
                                     MediaClass::Sink => {
-                                        let _ = self.target_device_removed(id).await;
+                                        let _ = guard!(&mut exit_rx, self.target_device_removed(id), pipewire_exited);
                                     }
                                     MediaClass::Duplex => {
-                                        let _ = self.source_device_removed(id).await;
-                                        let _ = self.target_device_removed(id).await;
+                                        let _ = guard!(&mut exit_rx, self.source_device_removed(id), pipewire_exited);
+                                        let _ = guard!(&mut exit_rx, self.target_device_removed(id), pipewire_exited);
                                     }
                                 }
                                 let _ = self.worker_sender.send(TransientChange).await;
                             }
                             if let Some((input, output)) = self.bridged_filters.remove(&id) {
                                 // Physical node is gone, remove the bridge filters
-                                let _ = self.filter_remove(input).await;
-                                let _ = self.filter_remove(output).await;
+                                let _ = guard!(&mut exit_rx, self.filter_remove(input), pipewire_exited);
+                                let _ = guard!(&mut exit_rx, self.filter_remove(output), pipewire_exited);
                             }
 
                         }
@@ -570,30 +622,46 @@ impl PipewireManager {
                                     match node_class {
                                         MediaClass::Source => {
                                             let sender = self.worker_sender.clone();
-                                            let _ = self.source_device_added(physical_node, sender).await;
+                                            let _ = guard!(
+                                                &mut exit_rx,
+                                                self.source_device_added(physical_node, sender),
+                                                pipewire_exited
+                                            );
                                         }
                                         MediaClass::Sink => {
                                             let sender = self.worker_sender.clone();
-                                            let _ = self.target_device_added(physical_node, sender).await;
+                                            let _ = guard!(
+                                                &mut exit_rx,
+                                                self.target_device_added(physical_node, sender),
+                                                pipewire_exited
+                                            );
                                         }
                                         MediaClass::Duplex => {
                                             let sender = self.worker_sender.clone();
-                                            let _ = self.source_device_added(physical_node.clone(), sender.clone()).await;
-                                            let _ = self.target_device_added(physical_node, sender).await;
+                                            let _ = guard!(
+                                                &mut exit_rx,
+                                                self.source_device_added(physical_node.clone(), sender.clone()),
+                                                pipewire_exited
+                                            );
+                                            let _ = guard!(
+                                                &mut exit_rx,
+                                                self.target_device_added(physical_node, sender),
+                                                pipewire_exited
+                                            );
                                         }
                                     }
                                 } else {
                                     // Device became unusable, disconnect it
                                     match node_class {
                                         MediaClass::Source => {
-                                            let _ = self.source_device_disconnect(id).await;
+                                            let _ = guard!(&mut exit_rx, self.source_device_disconnect(id), pipewire_exited);
                                         }
                                         MediaClass::Sink => {
-                                            let _ = self.target_device_disconnect(id).await;
+                                            let _ = guard!(&mut exit_rx, self.target_device_disconnect(id), pipewire_exited);
                                         }
                                         MediaClass::Duplex => {
-                                            let _ = self.source_device_disconnect(id).await;
-                                            let _ = self.target_device_disconnect(id).await;
+                                            let _ = guard!(&mut exit_rx, self.source_device_disconnect(id), pipewire_exited);
+                                            let _ = guard!(&mut exit_rx, self.target_device_disconnect(id), pipewire_exited);
                                         }
                                     }
                                 }
@@ -608,9 +676,17 @@ impl PipewireManager {
                             // a huge volume of links being sent at once. Before sending the new
                             // request, we need to wait for a moment for pipewire to catch up,
                             // otherwise we may end up with dodgy links or other problems.
-                            sleep(Duration::from_millis(100)).await;
+                            if or_exit(&mut exit_rx, sleep(Duration::from_millis(100))).await.is_none() {
+                                debug!("Pipewire exited while waiting to reestablish link");
+                                pipewire_exited = true;
+                                break;
+                            }
 
-                            if let Err(e) = self.link_create_type_to_type(source, target).await {
+                            if let Err(e) = guard!(
+                                &mut exit_rx,
+                                self.link_create_type_to_type(source, target),
+                                pipewire_exited
+                            ) {
                                 warn!("Unable to reestablish link: {}", e);
                             }
                         }
@@ -704,7 +780,7 @@ impl PipewireManager {
                         }
                         PipewireReceiver::NodeVolumeChanged(id, volume) => {
                             if initial_ready {
-                                if let Err(e) = self.sync_node_volume(id, volume).await {
+                                if let Err(e) = guard!(&mut exit_rx, self.sync_node_volume(id, volume), pipewire_exited) {
                                     warn!("Error Setting Volume: {}", e);
                                 }
                                 if self.worker_sender.capacity() > 0 {
@@ -713,7 +789,7 @@ impl PipewireManager {
                             }
                         }
                         PipewireReceiver::NodeMuteChanged(id, muted) => {
-                            if let Err(e) = self.sync_node_mute(id, muted).await {
+                            if let Err(e) = guard!(&mut exit_rx, self.sync_node_mute(id, muted), pipewire_exited) {
                                 warn!("Error Setting Mute State: {}", e);
                             }
 
@@ -723,14 +799,16 @@ impl PipewireManager {
                             }
                         }
                         PipewireReceiver::Quit => {
+                            // Note: the receiver wrapper consumes Quit and never forwards it, so
+                            // this arm shouldn't be reachable in practice.
                             break;
                         }
                     }
                 }
                 _ = Pin::as_mut(&mut initial_ready_timer), if !initial_ready => {
                     debug!("Activating Pipewire Volume Manager");
-                    self.sync_all_pipewire_volumes().await;
-                    self.sync_all_pipewire_mutes().await;
+                    guard!(&mut exit_rx, self.sync_all_pipewire_volumes(), pipewire_exited);
+                    guard!(&mut exit_rx, self.sync_all_pipewire_mutes(), pipewire_exited);
                     initial_ready = true;
                 }
                 Some(node_id) = application_ready_rx.recv() => {
@@ -766,6 +844,10 @@ impl PipewireManager {
         drop(runtime);
 
         info!("[Manager] Stopping Message Wrapper");
+
+        // Close the async side first
+        recv_async.close();
+
         let _ = send_sync.send(PipewireReceiver::Quit);
         let _ = receiver.join();
 
@@ -776,13 +858,23 @@ impl PipewireManager {
 }
 
 // Kinda ugly, but we're going to wrap around a blocking receiver, and bounce messages to an async
-pub fn run_receiver_wrapper(recv: StdRecv, resend: Sender<PipewireReceiver>) {
+pub fn run_receiver_wrapper(
+    recv: StdRecv,
+    resend: Sender<PipewireReceiver>,
+    exit_tx: watch::Sender<bool>,
+) {
     info!("[MessageWrapper] Starting Receive Wrapper");
     while let Ok(msg) = recv.recv() {
         if msg == PipewireReceiver::Quit {
             info!("[MessageWrapper] Stopping");
             // Received Quit message, break out.
             break;
+        }
+        if msg == PipewireReceiver::Exited {
+            // Raise the flag *before* forwarding: if the async channel is full, blocking_send
+            // could otherwise stall behind a stuck manager and the flag would never be set.
+            debug!("[MessageWrapper] Pipewire Exited, raising exit flag");
+            exit_tx.send_replace(true);
         }
         let _ = resend.blocking_send(msg);
     }
