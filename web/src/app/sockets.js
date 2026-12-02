@@ -191,7 +191,7 @@ export class WebsocketMeter {
   }
 
   disconnect() {
-    this.#websocket.close();
+    this.#websocket?.close();
   }
 }
 
